@@ -26,6 +26,30 @@
 
 ## 使用方式
 
+### 整體流程
+
+```mermaid
+flowchart TD
+    A["下載 pqc-scanner<br/>git clone 或 Download ZIP"] --> B["開啟 Git Bash<br/>cd /d/pqc-scanner"]
+    B --> C{"要掃什麼？"}
+    C -->|整台電腦| D["bash pc/run_pc_check.sh"]
+    C -->|單一程式專案| P["tools/cbom_scan.py"]
+    C -->|Python 排程| Q["pc/py_inventory.py"]
+    D --> E{"工具雜湊和<br/>MANIFEST.sha256 相同？"}
+    E -->|否| F["停止<br/>檢查檔案是否被改、<br/>換行是否變成 CRLF"]
+    E -->|是| G["pc/pc_scan.py 盤點<br/>連網軟體實測<br/>金鑰與憑證、設定<br/>Windows 與 Schannel"]
+    G -.->|有指定程式專案時一起掃| P
+    G --> H["evidence/pc-時間/<br/>02_report.md"]
+    P --> H2["你指定的<br/>報告與 CBOM"]
+    Q --> H3["evidence/pc-python-時間/<br/>03_report.md"]
+    H --> I["人工判讀<br/>排除誤判"]
+    H2 --> I
+    H3 --> I
+    I --> J["依 P0 → P1 → P2 → P3<br/>順序處理"]
+    J --> K["升級或改設定後重跑<br/>加 --compare 看前後差異"]
+    K -.-> C
+```
+
 ### 第一次使用：在 Git Bash 裡進到本專案資料夾
 
 所有指令都要在 **Git Bash** 這個終端機裡執行。Git Bash 是安裝 Git for Windows 時一起裝的。不能用 PowerShell 或「命令提示字元」：`run_pc_check.sh` 是 bash 腳本，而且要用到 Git Bash 附的 `openssl`、`ssh`。
