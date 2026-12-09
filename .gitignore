@@ -1,0 +1,6 @@
+# 盤點結果含系統弱點與金鑰位置，只留本機
+evidence/
+out/
+__pycache__/
+*.pyc
+*.class

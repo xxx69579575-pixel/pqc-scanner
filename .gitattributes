@@ -1,0 +1,2 @@
+# 保持 LF：run_pc_check.sh 用 MANIFEST.sha256 比對雜湊，CRLF 會比對失敗
+* text=auto eol=lf
