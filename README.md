@@ -13,7 +13,7 @@
 | 掃描器 | 掃什麼 | 產出 |
 |---|---|---|
 | `pc/pc_scan.py` | 整台電腦：連網軟體（OpenSSL、Windows 內建 curl、Git、Python、Node.js、Java、Docker、Chrome、Edge、ssh）實測金鑰交換；SSH／GPG 金鑰、Windows 個人憑證；Git、SSH、瀏覽器政策等設定；**Windows 版本與 Schannel 能不能用 ML-KEM**；BitLocker（讀你提供的輸出） | `evidence/pc-<時間>/`：`02_report.md`（中文報告）、`01_cbom.json`（CBOM）、`01_inventory.json`（原始資料）、`SHA256SUMS` |
-| `tools/cbom_scan.py` | 程式專案：28 種原始碼與設定檔、`package.json`、`requirements.txt` 比對 19 條演算法規則；憑證與私鑰檔（用 openssl 解析）；指定的 TLS 端點（是否支援 X25519MLKEM768、是否還接受 TLS 1.1） | 你指定的 CBOM（JSON）與報告（Markdown） |
+| `tools/cbom_scan.py` | 程式專案：28 種原始碼與設定檔、`package.json`、`requirements.txt` 比對 19 條演算法規則；憑證與私鑰檔（用 openssl 解析）；金鑰庫檔（`.pfx`、`.p12`、`.jks` 等，只列位置、不解開）；指定的 TLS 端點，例如網站、SaaS、ERP／CRM 的網址（是否支援 X25519MLKEM768、是否還接受 TLS 1.1、伺服器憑證） | 你指定的 CBOM（JSON）與報告（Markdown） |
 | `pc/py_inventory.py` | Python：所有直譯器（官方、uv、PATH、WSL）與虛擬環境；Windows 排程裡每一支用 Python 的工作（用哪個 Python、連網套件、外部網域、敏感度）；正在執行的 Python 程序 | `evidence/pc-python-<時間>/`：`03_report.md`、`01_interpreters.json`、`02_tasks.json`、`SHA256SUMS` |
 
 ## 需求
@@ -101,6 +101,11 @@ bash pc/run_pc_check.sh --bitlocker-file "C:/Users/<你>/Desktop/bitlocker.txt"
 python -I -X utf8 tools/cbom_scan.py --path D:/my-project --tls example.com:443 \
   --cbom out/cbom.json --report out/report.md
 
+# 只測幾個網址（例如公司用的 SaaS）：--path 給一個空資料夾即可；沒寫埠號時用 443
+mkdir -p out/empty
+python -I -X utf8 tools/cbom_scan.py --path out/empty --tls erp.example.com --tls crm.example.com:8443 \
+  --cbom out/saas.json --report out/saas.md
+
 # 3. Python 直譯器與排程（--venv-root 指定去哪裡找虛擬環境，可重複）
 python -I -X utf8 pc/py_inventory.py --venv-root D:/ --venv-root C:/Users/<你>
 ```
@@ -121,6 +126,7 @@ python -I -X utf8 pc/py_inventory.py --venv-root D:/ --venv-root C:/Users/<你>
 ```bash
 python -I -X utf8 tests/test_windows_schannel.py            # 只用假資料，不連網、不讀系統
 python -I -X utf8 tests/test_windows_schannel.py --this-pc  # 另外唯讀這台電腦的版本與 Schannel 設定
+python -I -X utf8 tests/test_cbom_scan.py                   # TLS 網站名稱（SNI）、網址拆解、金鑰庫檔偵測（不連網）
 ```
 
 ## 怎麼看結果
@@ -161,6 +167,33 @@ Disable-TlsEccCurve -Name X25519_MLKEM768
 
 只有對方也支援、而且是 TLS 1.3 時才會用上 ML-KEM；對方不支援時會自動退回 X25519。Chrome、Edge、Python 3.13、Node.js 這類自帶加密程式庫的軟體，不受 Windows 版本影響。
 
+## ERP、CRM、SaaS 怎麼掃
+
+這組工具能掃到哪裡，要看系統放在哪裡、你拿得到什麼：
+
+| 情況 | 能掃什麼 | 用哪支 | 掃不到（要另外處理） |
+|---|---|---|---|
+| SaaS 雲端服務（雲端 ERP／CRM、Microsoft 365 等） | 從外面測它的網址與 API：是否支援 X25519MLKEM768、是否還接受 TLS 1.1、伺服器憑證的演算法與到期日 | `cbom_scan.py --tls` | 廠商內部：資料庫加密、金鑰管理、備份、服務之間的連線。請廠商提供 PQC 遷移規劃 |
+| 公司自建的 ERP／CRM（地端伺服器） | ① 網頁與 API 端點（同上）② 有原始碼或看得到安裝資料夾時，掃程式碼與設定檔裡的 RSA、SHA-1、MD5、3DES 等，以及憑證、私鑰、金鑰庫檔 | `cbom_scan.py --tls`、`--path` | 封閉的商用程式（只有 .exe／.dll／.jar）；資料庫本身的加密設定；金鑰庫裡面的內容；要先用明文協商再加密的連線（STARTTLS） |
+| 員工電腦（連 ERP／CRM 的那一端） | 瀏覽器、Windows 內建加密（Schannel）、各軟體是否用 ML-KEM | `pc_scan.py` | 只支援 Windows |
+
+連線要真的用上抗量子加密，**伺服器和用戶端兩邊都要支援**，所以兩邊都要掃。
+
+做法：
+
+1. 列出公司在用的系統網址（登入頁、API 網址），各寫一個 `--tls`，一次測完，例如：
+   ```bash
+   python -I -X utf8 tools/cbom_scan.py --path out/empty \
+     --tls erp.example.com --tls crm.example.com --tls api.example.com:8443 \
+     --cbom out/saas.json --report out/saas.md
+   ```
+   工具會自動送出每個網址自己的網站名稱（SNI）；報告的「TLS 端點測試」表會列出送出的名稱。只有測 IP 位址、但要以某個網域的身分連線時，才需要加 `--sni 網域`（所有端點都會用這個名稱）。
+2. 地端系統若有原始碼、客製模組或安裝資料夾，用 `--path` 掃（可加 `--compare` 和前次比較）。
+3. 員工電腦跑 `bash pc/run_pc_check.sh`。
+4. 掃不到的部分，請廠商回覆 PQC 遷移時程與做法（例如何時支援 X25519MLKEM768、憑證何時換成抗量子簽章）。
+
+**只掃自己的系統，或已取得系統擁有者同意的系統。** TLS 測試只做加密握手、不送資料、每個網址約連 3 次，負擔很小，但對別人的系統做任何測試前，仍應先取得同意。
+
 ## 注意事項
 
 1. **結果是機密資料**：報告會列出弱點、金鑰位置、憑證編號、排程名稱，等於一張攻擊地圖。
@@ -168,7 +201,7 @@ Disable-TlsEccCurve -Name X25519_MLKEM768
    - 要給別人或 AI 工具看之前，先去掉帳號、主機名稱、路徑等識別資訊。
 2. **會對外連線**：
    - `pc_scan.py`、`py_inventory.py` 會讓各個軟體連 Cloudflare 的公開檢測網址 `https://www.cloudflare.com/cdn-cgi/trace`，只取回 `kex`（金鑰交換）和 `tls`（協定版本）兩個欄位，不記錄 IP。
-   - `cbom_scan.py` 只連你用 `--tls` 指定的端點。
+   - `cbom_scan.py` 只連你用 `--tls` 指定的端點。只測自己的系統，或已取得擁有者同意的系統。
 3. **會讀哪些東西**：
    - SSH 金鑰（`~/.ssh`、WSL 各發行版的 `~/.ssh`）、GPG 金鑰、Windows 個人憑證：只記演算法、長度、到期日、有沒有密碼，**不讀金鑰內容**。
    - 找 Java 時會走訪 Program Files、使用者資料夾、ProgramData、`D:\` 等位置（有深度限制）。
@@ -186,6 +219,8 @@ Disable-TlsEccCurve -Name X25519_MLKEM768
 ## 限制
 
 - 只掃本機；遠端主機要把工具放到那台執行。
+- TLS 端點只測直接加密的連線（HTTPS、IMAPS 等）；要先用明文協商再加密的（STARTTLS：郵件 587、多數資料庫連線）不支援。
+- 金鑰庫檔（`.pfx`、`.p12`、`.jks` 等）只列出位置，不解開；封閉的商用程式掃不到裡面用的演算法。
 - 看不到硬體安全模組（HSM）、網通設備、第三方服務的內部。
 - 瀏覽器與 Docker 依版本推定，未逐一實測。
 - Windows 是否已裝特定累積更新，只依 build 號碼推定；Schannel 實際有沒有用上 ML-KEM，以「Windows 內建 curl（Schannel）」那一列的實測為準。

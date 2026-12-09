@@ -25,14 +25,19 @@ import subprocess
 import uuid
 from pathlib import Path
 
-TOOL_VERSION = "0.2"
+TOOL_VERSION = "0.3"
 # 0.2（2026-12-03）：加 .tsx／.jsx／.mjs／.cjs 與相依清單檔（package.json、requirements.txt）；
 # 加「以函式庫呼叫的簽章」規則（Solana／NaCl 的 Ed25519、Ethereum／Bitcoin 的 secp256k1）。
+# 0.3（2026-12-09）：TLS 端點沒指定 --sni 時，改用每個端點自己的主機名稱（原本固定送 localhost，
+# 測 SaaS 等共用平台會連不上或測到別的服務）；IP 位址不送名稱；沒寫埠號時用 443。
+# 掃資料夾時列出金鑰庫檔（.pfx、.p12、.jks 等），只列位置、不解開。
 SOURCE_EXT = {".py", ".java", ".go", ".js", ".ts", ".cs", ".c", ".h", ".cpp", ".rb", ".php",
               ".kt", ".scala", ".rs", ".swift", ".conf", ".cfg", ".ini", ".yaml", ".yml",
               ".properties", ".xml", ".toml", ".sh", ".tsx", ".jsx", ".mjs", ".cjs"}
 SOURCE_NAMES = {"package.json", "requirements.txt"}
 KEYCERT_EXT = {".pem", ".crt", ".cer", ".der", ".key", ".p8"}
+# 金鑰庫：通常有密碼保護，只列位置、不解開（ERP／CRM 的 Java 應用伺服器、IIS 常見）
+KEYSTORE_EXT = {".pfx", ".p12", ".jks", ".jceks", ".keystore", ".bks"}
 # .runtime／site-packages：應用程式自帶的直譯器與第三方套件，不是專案自己的程式（2026-12-02 掃描實際專案時加入）
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".runtime", "site-packages"}
 MAX_BYTES = 2_000_000
@@ -245,33 +250,76 @@ def scan_keys_certs(root, openssl):
     return findings
 
 
+def scan_keystores(root):
+    """列出金鑰庫檔的位置。不讀內容、不嘗試密碼。"""
+    findings = []
+    for p in walk(root):
+        ext = p.suffix.lower()
+        if ext in KEYSTORE_EXT:
+            findings.append({"kind": "金鑰庫檔", "name": f"{ext[1:].upper()} 金鑰庫（未解析）", "status": "hygiene",
+                             "priority": "P2", "location": rel(p, root), "lines": [], "keystore": ext[1:],
+                             "note": "通常有密碼保護，工具不解開。請人工確認裡面憑證與私鑰的演算法、到期日，"
+                                     "以及檔案權限、密碼保管方式"})
+    return findings
+
+
 # ---------- 3. TLS 端點 ----------
+def parse_target(t):
+    """「主機:埠」→（連線位址, 主機名稱, 是否為 IP）。沒寫埠號時用 443；IPv6 要寫成 [2001:db8::1]:443。"""
+    t = t.strip()
+    if t.startswith("["):
+        host, _, rest = t[1:].partition("]")
+        port = rest[1:] if rest.startswith(":") and rest[1:].isdigit() else "443"
+        return f"[{host}]:{port}", host, True
+    host, sep, port = t.rpartition(":")
+    if not sep or not port.isdigit():
+        host, port = t, "443"
+    is_ip = bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host))
+    return f"{host}:{port}", host, is_ip
+
+
+def sni_for(target, sni):
+    """要送出的網站名稱（SNI）：有指定 --sni 就用它；否則用端點的主機名稱；IP 位址不送（RFC 6066 不允許）。"""
+    _, host, is_ip = parse_target(target)
+    return sni or (None if is_ip else host)
+
+
 def s_client(openssl, target, sni, extra):
-    cmd = [openssl, "s_client", "-connect", target, "-servername", sni, "-showcerts"] + extra
+    cmd = ([openssl, "s_client", "-connect", target] + (["-servername", sni] if sni else ["-noservername"])
+           + ["-showcerts"] + extra)
     _, out = run(cmd, stdin=b"", timeout=15)
     m = re.search(r"^New, ([^,]+), Cipher is (\S+)", out, re.M)
     if not m or m.group(1) == "(NONE)":
         return None
-    g = (re.search(r"Negotiated TLS1\.3 group:\s*(\S+)", out)
-         or re.search(r"(?:Peer|Server) Temp Key:\s*([^,\n]+)", out))
+    g = re.search(r"Negotiated TLS1\.3 group:\s*(\S+)", out)
+    if g:
+        group = g.group(1)
+    else:  # 例如「Peer Temp Key: ECDH, prime256v1, 256 bits」→「ECDH prime256v1」（原本只取到 ECDH）
+        tk = re.search(r"(?:Peer|Server) Temp Key:\s*([^\n]+)", out)
+        group = re.sub(r",\s*\d+ bits\s*$", "", tk.group(1).strip()).replace(", ", " ") if tk else ""
     b = re.search(r"has read (\d+) bytes and written (\d+) bytes", out)
     pem = re.search(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", out, re.S)
-    return {"protocol": m.group(1), "cipher": m.group(2), "group": g.group(1).strip() if g else "",
+    return {"protocol": m.group(1), "cipher": m.group(2), "group": group,
             "read": int(b.group(1)) if b else None, "written": int(b.group(2)) if b else None,
             "pem": pem.group(0) if pem else None}
 
 
 def scan_tls(openssl, targets, sni):
     endpoints, findings = [], []
-    for t in targets:
-        d = s_client(openssl, t, sni, [])
+    for raw in targets:
+        t = parse_target(raw)[0]
+        name = sni_for(raw, sni)
+        d = s_client(openssl, t, name, [])
         if d is None:
             findings.append({"kind": "TLS 端點", "name": t, "status": "hygiene", "priority": "P1",
-                             "location": t, "lines": [], "note": "無法連線，請確認端點與授權範圍"})
+                             "location": t, "lines": [],
+                             "note": "無法連線：請確認網址、埠號、網路與授權範圍。郵件 587、多數資料庫這類"
+                                     "要先用明文協商再加密的連線（STARTTLS），本工具不支援"})
             continue
-        hybrid = s_client(openssl, t, sni, ["-groups", "X25519MLKEM768"]) is not None
-        legacy = s_client(openssl, t, sni, ["-tls1_1", "-cipher", "DEFAULT:@SECLEVEL=0"]) is not None
-        ep = {"target": t, "protocol": d["protocol"], "cipher": d["cipher"], "default_group": d["group"],
+        hybrid = s_client(openssl, t, name, ["-groups", "X25519MLKEM768"]) is not None
+        legacy = s_client(openssl, t, name, ["-tls1_1", "-cipher", "DEFAULT:@SECLEVEL=0"]) is not None
+        ep = {"target": t, "sni": name or "（IP 位址，不送）", "protocol": d["protocol"], "cipher": d["cipher"],
+              "default_group": d["group"],
               "hybrid_supported": hybrid, "tls11_accepted": legacy, "read": d["read"], "written": d["written"]}
         endpoints.append(ep)
         if legacy:
@@ -334,13 +382,20 @@ def build_cbom(findings, endpoints, scope, counts):
                       "evidence": {"occurrences": [{"location": f["location"]}]},
                       "properties": [{"name": "pqclab:algorithm", "value": k["alg"]},
                                      {"name": "pqclab:encrypted", "value": str(k["encrypted"]).lower()}]})
+    for i, f in enumerate(x for x in findings if "keystore" in x):
+        comps.append({"type": "cryptographic-asset", "bom-ref": f"crypto/keystore/{i}", "name": f"keystore {i}",
+                      "cryptoProperties": {"assetType": "related-crypto-material",
+                                           "relatedCryptoMaterialProperties": {"type": "unknown", "format": f["keystore"]}},
+                      "evidence": {"occurrences": [{"location": f["location"]}]},
+                      "properties": [{"name": "pqclab:status", "value": "not-parsed"}]})
     for e in endpoints:
         comps.append({"type": "cryptographic-asset", "bom-ref": f"crypto/protocol/tls-{slug(e['target'])}",
                       "name": f"TLS {e['target']}",
                       "cryptoProperties": {"assetType": "protocol", "protocolProperties": {
                           "type": "tls", "version": e["protocol"].replace("TLSv", ""),
                           "cipherSuites": [{"name": e["cipher"]}]}},
-                      "properties": [{"name": "pqclab:negotiatedGroup", "value": e["default_group"]},
+                      "properties": [{"name": "pqclab:sni", "value": e.get("sni", "")},
+                                     {"name": "pqclab:negotiatedGroup", "value": e["default_group"]},
                                      {"name": "pqclab:hybridSupported", "value": str(e["hybrid_supported"]).lower()},
                                      {"name": "pqclab:tls11Accepted", "value": str(e["tls11_accepted"]).lower()}]})
     summary = {"counts": counts, "endpoints": endpoints}
@@ -394,29 +449,32 @@ def render_report(findings, endpoints, counts, scope, cbom_name, compare=None):
             L.append(f"| {p} | {f['kind']} | {f['name']} | `{loc}` | {STATUS_TEXT[f['status']]} | {f['note']} |")
     if endpoints:
         L += ["", "## TLS 端點測試", "",
-              "| 端點 | 通訊協定 | 預設協商群組 | 支援 PQC 混合 | 接受 TLS 1.1 | 握手讀取／寫入 (bytes) |",
-              "|---|---|---|---|---|---|"]
+              "| 端點 | 送出的網站名稱（SNI） | 通訊協定 | 預設協商群組 | 支援 PQC 混合 | 接受 TLS 1.1 | 握手讀取／寫入 (bytes) |",
+              "|---|---|---|---|---|---|---|"]
         for e in endpoints:
-            L.append(f"| {e['target']} | {e['protocol']} | {e['default_group']} | {yes_no(e['hybrid_supported'])} | "
-                     f"{yes_no(e['tls11_accepted'])} | {e['read']}／{e['written']} |")
+            L.append(f"| {e['target']} | {e.get('sni', '-')} | {e['protocol']} | {e['default_group']} | "
+                     f"{yes_no(e['hybrid_supported'])} | {yes_no(e['tls11_accepted'])} | {e['read']}／{e['written']} |")
     L += ["", "## 排序規則", "",
           "- P0：SHA-1、MD5、3DES、RC4、TLS 1.0／1.1、SHA-1 簽章憑證、未加密的私鑰檔",
           "- P1：對外 TLS 端點未啟用混合模式（HNDL）；RSA／ECC 憑證效期跨過 2030 年（TNFL）",
           "- P2：程式碼中的 RSA、ECDSA、ECDH、DH、DSA、Ed25519、X25519（含以函式庫呼叫的 Solana／NaCl Ed25519、"
-          "Ethereum／Bitcoin secp256k1）；其他 RSA／ECC 憑證",
+          "Ethereum／Bitcoin secp256k1）；其他 RSA／ECC 憑證；金鑰庫檔（未解析，需人工確認）",
           "- P3：AES-128 等量子強度減半的演算法",
           "", "## 限制", "",
           "- 規則比對會有誤判與漏判，結果需人工確認",
           "- 看不到 HSM、KMS、網通設備與第三方服務內部，需搭配廠商報表與問卷",
+          "- TLS 端點只測直接加密的連線（HTTPS、IMAPS 等）；要先用明文協商再加密的（STARTTLS：郵件 587、多數資料庫）不支援",
+          "- 金鑰庫檔（.pfx、.p12、.jks 等）只列位置，不解開；封閉的商用程式（只有執行檔）掃不到裡面的演算法",
           "- 為了保密，本報告不列程式碼片段與憑證主體名稱"]
     return "\n".join(L) + "\n"
 
 
 def main():
-    ap = argparse.ArgumentParser(description="PQC 遷移練習用的密碼資產盤點工具")
+    ap = argparse.ArgumentParser(description="PQC 密碼資產盤點：程式專案、憑證與金鑰檔、TLS 端點")
     ap.add_argument("--path", required=True, help="要掃描的資料夾")
-    ap.add_argument("--tls", action="append", default=[], help="要測試的 TLS 端點 host:port，可重複")
-    ap.add_argument("--sni", default="localhost")
+    ap.add_argument("--tls", action="append", default=[], help="要測試的 TLS 端點「主機:埠」（沒寫埠號用 443），可重複")
+    ap.add_argument("--sni", default=None,
+                    help="所有端點都送這個網站名稱；不指定時用每個端點自己的主機名稱（IP 位址則不送）")
     ap.add_argument("--openssl", default=os.environ.get("OPENSSL", "openssl"))
     ap.add_argument("--cbom", required=True, help="CBOM 輸出路徑（JSON）")
     ap.add_argument("--report", required=True, help="報告輸出路徑（Markdown）")
@@ -424,11 +482,12 @@ def main():
     a = ap.parse_args()
 
     root = Path(a.path).resolve()
-    findings = scan_sources(root) + scan_keys_certs(root, a.openssl)
+    findings = scan_sources(root) + scan_keys_certs(root, a.openssl) + scan_keystores(root)
     endpoints, tls_findings = scan_tls(a.openssl, a.tls, a.sni)
     findings += tls_findings
     counts = {p: sum(1 for f in findings if f["priority"] == p) for p in PRIORITY_ORDER}
-    scope = f"{root.name}/（程式碼、設定、憑證、私鑰）" + (f"＋TLS 端點 {', '.join(a.tls)}" if a.tls else "")
+    scope = (f"{root.name}/（程式碼、設定、憑證、私鑰、金鑰庫檔）"
+             + (f"＋TLS 端點 {', '.join(e['target'] for e in endpoints) or ', '.join(a.tls)}" if a.tls else ""))
 
     cbom = build_cbom(findings, endpoints, scope, counts)
     Path(a.cbom).write_text(json.dumps(cbom, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
