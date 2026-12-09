@@ -26,6 +26,37 @@
 
 ## 使用方式
 
+### 第一次使用：在 Git Bash 裡進到本專案資料夾
+
+所有指令都要在 **Git Bash** 這個終端機裡執行。Git Bash 是安裝 Git for Windows 時一起裝的。不能用 PowerShell 或「命令提示字元」：`run_pc_check.sh` 是 bash 腳本，而且要用到 Git Bash 附的 `openssl`、`ssh`。
+
+1. **下載**（只要做一次）。在 Git Bash 執行下面兩行，或在 GitHub 頁面按「Code → Download ZIP」下載後解壓縮（解壓縮出來的資料夾叫 `pqc-scanner-main`，下面的路徑要跟著改）：
+   ```bash
+   cd /d/                      # 想放在哪個磁碟或資料夾就先切過去
+   git clone https://github.com/xxx69579575-pixel/pqc-scanner.git
+   ```
+2. **開啟 Git Bash**，兩種方法任選一種：
+   - 開始功能表搜尋「Git Bash」。
+   - 在檔案總管打開 `pqc-scanner` 資料夾，在空白處按右鍵 →「顯示更多選項」（Windows 11）→「Open Git Bash here」。這樣開好就已經在資料夾裡，可以跳過第 3 步。
+3. **切換到本專案資料夾**。Git Bash 的路徑寫法和 Windows 不同：`D:\pqc-scanner` 要寫成 `/d/pqc-scanner`，用斜線 `/`，磁碟代號小寫、前面加 `/`：
+   ```bash
+   cd /d/pqc-scanner
+   ```
+4. **確認位置**：提示字元那一行會顯示 `/d/pqc-scanner`（用 git clone 下載的，後面還會有 `(main)`）。輸入 `ls` 應該看得到 `pc`、`tools`、`README.md`。
+5. **執行**（見下一段）。整台電腦盤點時，畫面可能幾分鐘沒有動靜，這是正常的，不要關掉。跑完最後一行會出現：
+   ```
+   盤點完成：evidence/pc-<日期>-<時間>　P0 … 項、P1 … 項、P2 … 項、P3 … 項、OK … 項
+   ```
+6. **看結果**：用檔案總管打開 `evidence\pc-<日期>-<時間>\`，`02_report.md` 是中文報告，用記事本或 VS Code 都能開。這個資料夾不會被 git 上傳，但內容是機密（見「注意事項」）。
+
+常見問題：
+
+- 出現「腳本與 MANIFEST.sha256 不符，停止執行」：工具檔案被改過，或換行被轉成 CRLF。用 `git status` 看哪個檔案被改；如果是自己改的，照「注意事項」第 4 點重新產生雜湊。
+- 出現 `No such file or directory`：通常是沒有進到本專案資料夾，回到第 3 步。
+- 出現 `python: command not found`：沒有安裝 Python，或安裝時沒有勾選「Add python.exe to PATH」。
+
+### 各種用法
+
 以下指令都在 Git Bash、本專案資料夾內執行。
 
 ```bash
